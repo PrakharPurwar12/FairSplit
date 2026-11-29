@@ -208,16 +208,29 @@ class UserListView(generics.ListAPIView):
         return qs
 
 
-def get_oauth_redirect_uri():
+def _is_valid_oauth_callback_uri(uri):
+    if not uri:
+        return False
+    return uri.startswith(("http://localhost", "http://127.0.0.1", "https://"))
+
+
+def get_oauth_redirect_uri(request=None):
+    if request is not None:
+        req_uri = request.query_params.get("redirect_uri") or (
+            request.data.get("redirect_uri") if isinstance(request.data, dict) else None
+        )
+        if req_uri and _is_valid_oauth_callback_uri(req_uri.strip()):
+            return req_uri.strip().rstrip("/")
+
     explicit_uri = get_env_val("GOOGLE_REDIRECT_URI")
-    if explicit_uri and explicit_uri != "http://localhost/auth/callback":
-        return explicit_uri
+    if explicit_uri:
+        return explicit_uri.strip().rstrip("/")
 
     frontend_url = get_env_val("FRONTEND_URL")
-    if frontend_url:
-        return f"{frontend_url.rstrip('/')}/auth/callback"
+    if frontend_url and _is_valid_oauth_callback_uri(frontend_url.strip()):
+        return f"{frontend_url.strip().rstrip('/')}/auth/callback"
 
-    return explicit_uri or "http://localhost/auth/callback"
+    return "http://localhost/auth/callback"
 
 
 class OAuthURLView(APIView):
@@ -225,23 +238,33 @@ class OAuthURLView(APIView):
 
     def get(self, request):
         provider = request.query_params.get("provider", "google").lower()
-        redirect_uri = get_oauth_redirect_uri()
+        redirect_uri = get_oauth_redirect_uri(request)
 
         if provider == "google":
             client_id = get_env_val("GOOGLE_CLIENT_ID")
+            if not client_id:
+                return Response(
+                    {"error": "Google OAuth is not configured (GOOGLE_CLIENT_ID missing)."},
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
             auth_url = (
                 f"https://accounts.google.com/o/oauth2/v2/auth?"
                 f"client_id={client_id}&redirect_uri={redirect_uri}&"
                 f"response_type=code&scope=openid%20email%20profile&access_type=offline&prompt=consent"
             )
-            return Response({"url": auth_url, "provider": "google"})
+            return Response({"url": auth_url, "provider": "google", "redirect_uri": redirect_uri})
         elif provider == "github":
             client_id = get_env_val("GITHUB_CLIENT_ID")
+            if not client_id:
+                return Response(
+                    {"error": "GitHub OAuth is not configured (GITHUB_CLIENT_ID missing)."},
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
             auth_url = (
                 f"https://github.com/login/oauth/authorize?"
                 f"client_id={client_id}&redirect_uri={redirect_uri}&scope=user:email"
             )
-            return Response({"url": auth_url, "provider": "github"})
+            return Response({"url": auth_url, "provider": "github", "redirect_uri": redirect_uri})
         else:
             return Response({"error": "Unsupported provider"}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -252,7 +275,7 @@ class OAuthLoginView(APIView):
     def post(self, request):
         provider = request.data.get("provider", "").lower()
         code = request.data.get("code")
-        redirect_uri = request.data.get("redirect_uri") or get_oauth_redirect_uri()
+        redirect_uri = request.data.get("redirect_uri") or get_oauth_redirect_uri(request)
 
         if not provider or not code:
             return Response(
@@ -424,7 +447,7 @@ class OAuthLoginView(APIView):
                 )
 
             # Check if user with existing email exists
-            user = User.objects.filter(email=email).first()
+            user = User.objects.filter(email__iexact=email).first()
             is_new_user = False
 
             if user:

@@ -28,8 +28,10 @@ const AuthCallback = () => {
       processedRef.current = true;
 
       try {
-        const loginData = await oauthLogin(storedProvider, code);
+        const storedRedirectUri = localStorage.getItem('oauth_redirect_uri');
+        const loginData = await oauthLogin(storedProvider, code, storedRedirectUri);
         localStorage.removeItem('oauth_provider');
+        localStorage.removeItem('oauth_redirect_uri');
 
         const pendingInviteToken = localStorage.getItem('pending_invite_token');
         const isNewUser = loginData.is_new_user || !loginData.user?.is_onboarded;

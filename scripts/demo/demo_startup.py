@@ -39,7 +39,7 @@ REGION            = "ap-south-1"
 OPS_INSTANCE      = "i-06af045a00bfcd0d7"
 APP_INSTANCE      = "i-093ca6d689980d38d"
 OPS_SG_ID         = "sg-0940c096a8404eb99"
-LOCAL_APP_PORT    = 8080       # localhost tunnel -> App
+LOCAL_APP_PORT    = 80         # localhost tunnel -> App (matches OAuth http://localhost/auth/callback)
 LOCAL_NAGIOS_PORT = 8081       # localhost tunnel -> Nagios
 # ──────────────────────────────────────────────────────────────────────────────
 
@@ -279,9 +279,9 @@ def sync_app_env_with_ip(app_ip):
     py_sync = (
         "cd /opt/fairsplit/repo && python3 -c \""
         "p='.env'; raw=open(p).read(); lines=raw.splitlines(); out=[]; "
-        f"ip='{app_ip}'; lport='{LOCAL_APP_PORT}'; "
+        f"ip='{app_ip}'; "
         "ah=f'{ip},172.31.14.13,localhost,127.0.0.1,backend'; "
-        "orig=f'http://{ip},http://localhost,http://localhost:{lport},http://127.0.0.1,http://127.0.0.1:{lport},https://fair-split-5w3v.vercel.app,https://fairsplit-app-beta.vercel.app'; "
+        "orig=f'http://{ip},http://localhost,http://localhost:8080,http://127.0.0.1,http://127.0.0.1:8080,https://fair-split-5w3v.vercel.app,https://fairsplit-app-beta.vercel.app'; "
         "[out.append('ALLOWED_HOSTS='+ah) if l.startswith('ALLOWED_HOSTS=') else "
         "out.append('CSRF_TRUSTED_ORIGINS='+orig) if l.startswith('CSRF_TRUSTED_ORIGINS=') else "
         "out.append('CORS_ALLOWED_ORIGINS='+orig) if l.startswith('CORS_ALLOWED_ORIGINS=') else "
@@ -380,7 +380,7 @@ def open_browser(url):
 
 
 def print_summary(ops_ip, app_ip, nagios_pass):
-    app_local    = f"http://localhost:{LOCAL_APP_PORT}/"
+    app_local    = "http://localhost/" if LOCAL_APP_PORT == 80 else f"http://localhost:{LOCAL_APP_PORT}/"
     app_direct   = f"http://{app_ip}/"
     nagios_local = f"http://localhost:{LOCAL_NAGIOS_PORT}/nagios4/"
     nagios_svc   = f"http://localhost:{LOCAL_NAGIOS_PORT}/nagios4/cgi-bin/status.cgi?host=all"
@@ -522,7 +522,7 @@ def main():
     step(12, "Opening browser tabs...")
     time.sleep(1)
     if is_port_in_use(LOCAL_APP_PORT):
-        open_browser(f"http://localhost:{LOCAL_APP_PORT}/")
+        open_browser("http://localhost/" if LOCAL_APP_PORT == 80 else f"http://localhost:{LOCAL_APP_PORT}/")
     else:
         open_browser(f"http://{app_ip}/")
 

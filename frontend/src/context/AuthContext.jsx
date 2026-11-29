@@ -37,8 +37,8 @@ export const AuthProvider = ({ children }) => {
     return data;
   };
 
-  const oauthLogin = async (provider, code) => {
-    const data = await AuthService.oauthLogin(provider, code);
+  const oauthLogin = async (provider, code, redirectUri = null) => {
+    const data = await AuthService.oauthLogin(provider, code, redirectUri);
     const userData = data.user || (await AuthService.getCurrentUser());
     setUser(userData);
     setIsAuthenticated(true);

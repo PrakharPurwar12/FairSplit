@@ -12,7 +12,20 @@ const SocialButtons = () => {
     setLoadingProvider(provider);
     try {
       localStorage.setItem('oauth_provider', provider);
-      const res = await AuthService.getOAuthUrl(provider);
+      const isLocalOrHttps =
+        window.location.hostname === 'localhost' ||
+        window.location.hostname === '127.0.0.1' ||
+        window.location.protocol === 'https:';
+      const redirectUri = isLocalOrHttps ? `${window.location.origin}/auth/callback` : null;
+      if (redirectUri) {
+        localStorage.setItem('oauth_redirect_uri', redirectUri);
+      } else {
+        localStorage.removeItem('oauth_redirect_uri');
+      }
+      const res = await AuthService.getOAuthUrl(provider, redirectUri);
+      if (res.redirect_uri) {
+        localStorage.setItem('oauth_redirect_uri', res.redirect_uri);
+      }
       if (res.url) {
         window.location.href = res.url;
       } else {

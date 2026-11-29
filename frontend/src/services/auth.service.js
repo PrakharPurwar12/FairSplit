@@ -47,16 +47,20 @@ const AuthService = {
     return response.data;
   },
 
-  async getOAuthUrl(provider) {
-    const response = await api.get(`/account/oauth/url/?provider=${provider}`);
+  async getOAuthUrl(provider, redirectUri = null) {
+    const query = redirectUri
+      ? `provider=${provider}&redirect_uri=${encodeURIComponent(redirectUri)}`
+      : `provider=${provider}`;
+    const response = await api.get(`/account/oauth/url/?${query}`);
     return response.data;
   },
 
-  async oauthLogin(provider, code) {
-    const response = await api.post('/account/oauth/login/', {
-      provider,
-      code,
-    });
+  async oauthLogin(provider, code, redirectUri = null) {
+    const payload = { provider, code };
+    if (redirectUri) {
+      payload.redirect_uri = redirectUri;
+    }
+    const response = await api.post('/account/oauth/login/', payload);
     if (response.data.access) {
       localStorage.setItem('access_token', response.data.access);
       localStorage.setItem('refresh_token', response.data.refresh);
