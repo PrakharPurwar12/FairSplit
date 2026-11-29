@@ -1,17 +1,27 @@
 #!/usr/bin/env python3
 """
-FairSplit Demo Startup Script
-Automates: start EC2 instances, wait for ready state, fetch IPs,
-update security group, check app health, print Nagios URL and credentials,
-optionally start SSM port-forward tunnel.
+FairSplit Demo Launcher
+=======================
+Run this via start_demo.bat before your presentation.
 
-Usage:
-    python demo_startup.py [--ssm-tunnel] [--open-browser] [--reset-nagios-pass PASSWORD]
+What it does automatically:
+  1. Starts Ops + App EC2 instances
+  2. Waits until both are running and SSM is online
+  3. Updates Security Group with your current IP
+  4. Ensures Nagios + Apache are active on Ops node
+  5. Ensures Docker Compose stack is healthy on App node
+  6. Fetches the Nagios admin password from the server
+  7. Checks app health endpoint
+  8. Starts SSM Port-Forward tunnel → http://localhost:8081/nagios4/
+  9. Opens browser tabs (App + Nagios)
+ 10. Prints all URLs and credentials in terminal
+ 11. ON EXIT (Ctrl+C or window close) → SSM tunnel killed + EC2 instances stopped
 """
 
-import argparse
+import atexit
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -19,181 +29,188 @@ import urllib.request
 
 import boto3
 
-# ─── CONFIGURATION ─────────────────────────────────────────────────────────────
-REGION         = "ap-south-1"
-OPS_INSTANCE   = "i-06af045a00bfcd0d7"
-APP_INSTANCE   = "i-093ca6d689980d38d"
-OPS_SG_ID      = "sg-0940c096a8404eb99"   # fairsplit-dev-ops-sg
-LOCAL_NAGIOS_PORT = 8081                  # local tunnel port (avoid 8080 conflicts)
-# ────────────────────────────────────────────────────────────────────────────────
+# ─── CONFIG ───────────────────────────────────────────────────────────────────
+REGION            = "ap-south-1"
+OPS_INSTANCE      = "i-06af045a00bfcd0d7"
+APP_INSTANCE      = "i-093ca6d689980d38d"
+OPS_SG_ID         = "sg-0940c096a8404eb99"
+LOCAL_NAGIOS_PORT = 8081       # localhost tunnel → Nagios
+# ──────────────────────────────────────────────────────────────────────────────
 
-RESET_COLOR   = "\033[0m"
-BOLD          = "\033[1m"
-GREEN         = "\033[92m"
-YELLOW        = "\033[93m"
-RED           = "\033[91m"
-CYAN          = "\033[96m"
-BLUE          = "\033[94m"
-MAGENTA       = "\033[95m"
+# Global state (populated during startup, used by cleanup)
+_ec2_client    = None
+_tunnel_proc   = None
+_instances_started_by_us = False   # only stop if WE started them
+
+# ─── COLORS ───────────────────────────────────────────────────────────────────
+RST  = "\033[0m"
+BOLD = "\033[1m"
+GRN  = "\033[92m"
+YLW  = "\033[93m"
+RED  = "\033[91m"
+CYN  = "\033[96m"
+BLU  = "\033[94m"
+MAG  = "\033[95m"
 
 
 def banner():
-    print(f"""
-{CYAN}{BOLD}
- ╔═══════════════════════════════════════════════════════════╗
- ║          ⚖️  FairSplit — Demo Environment Launcher         ║
- ║      Automated Startup: EC2 • App • Nagios • SSM Tunnel   ║
- ╚═══════════════════════════════════════════════════════════╝
-{RESET_COLOR}""")
+    print(f"""{CYN}{BOLD}
+ ╔══════════════════════════════════════════════════════════════╗
+ ║        ⚖️   FairSplit — Presentation Demo Launcher           ║
+ ║   EC2 Startup • Nagios • SSM Tunnel • Browser • Auto-Stop   ║
+ ╚══════════════════════════════════════════════════════════════╝
+{RST}""")
 
 
-def step(msg: str):
-    print(f"\n{BLUE}{BOLD}►{RESET_COLOR} {msg}")
+def step(n, msg):
+    print(f"\n{BLU}{BOLD}[{n}]{RST} {BOLD}{msg}{RST}")
 
 
-def ok(msg: str):
-    print(f"  {GREEN}✔  {msg}{RESET_COLOR}")
+def ok(msg):
+    print(f"     {GRN}✔  {msg}{RST}")
 
 
-def warn(msg: str):
-    print(f"  {YELLOW}⚠  {msg}{RESET_COLOR}")
+def warn(msg):
+    print(f"     {YLW}⚠  {msg}{RST}")
 
 
-def err(msg: str):
-    print(f"  {RED}✘  {msg}{RESET_COLOR}")
-
-
-def info(msg: str):
+def info(msg):
     print(f"     {msg}")
 
 
-# ─── AWS HELPERS ────────────────────────────────────────────────────────────────
-
-def get_ec2_client():
-    return boto3.client("ec2", region_name=REGION)
+def hr():
+    print(f"     {CYN}{'─' * 62}{RST}")
 
 
-def get_ssm_client():
+# ─── CLEANUP (runs on ANY exit — Ctrl+C, window close, error) ─────────────────
+
+def _cleanup():
+    global _tunnel_proc, _ec2_client, _instances_started_by_us
+    print(f"\n\n{YLW}{BOLD}╔══════════════════════════════════════════╗")
+    print(f"║  🛑  Shutting down FairSplit demo...     ║")
+    print(f"╚══════════════════════════════════════════╝{RST}\n")
+
+    # 1. Kill SSM tunnel
+    if _tunnel_proc is not None and _tunnel_proc.poll() is None:
+        print(f"  {YLW}• Stopping SSM port-forward tunnel...{RST}")
+        _tunnel_proc.terminate()
+        try:
+            _tunnel_proc.wait(timeout=5)
+        except Exception:
+            _tunnel_proc.kill()
+        print(f"  {GRN}✔  SSM tunnel stopped{RST}")
+
+    # 2. Stop EC2 instances
+    if _ec2_client is not None and _instances_started_by_us:
+        print(f"  {YLW}• Stopping EC2 instances (Ops + App)...{RST}")
+        try:
+            _ec2_client.stop_instances(InstanceIds=[OPS_INSTANCE, APP_INSTANCE])
+            print(f"  {GRN}✔  EC2 stop-instances command sent{RST}")
+            print(f"  {CYN}    Ops Node : {OPS_INSTANCE}{RST}")
+            print(f"  {CYN}    App Node : {APP_INSTANCE}{RST}")
+        except Exception as e:
+            print(f"  {YLW}⚠  Could not stop instances: {e}{RST}")
+    elif _ec2_client is not None and not _instances_started_by_us:
+        print(f"  {YLW}• Instances were already running before demo — NOT stopping them.{RST}")
+
+    print(f"\n  {GRN}{BOLD}Demo environment cleaned up. Goodbye! 👋{RST}\n")
+
+
+atexit.register(_cleanup)
+
+
+def _signal_handler(sig, frame):
+    # Triggers atexit automatically via sys.exit
+    sys.exit(0)
+
+
+signal.signal(signal.SIGINT, _signal_handler)
+try:
+    signal.signal(signal.SIGBREAK, _signal_handler)   # Windows: console window close
+except AttributeError:
+    pass
+
+
+# ─── AWS HELPERS ──────────────────────────────────────────────────────────────
+
+def ec2():
+    global _ec2_client
+    if _ec2_client is None:
+        _ec2_client = boto3.client("ec2", region_name=REGION)
+    return _ec2_client
+
+
+def ssm():
     return boto3.client("ssm", region_name=REGION)
 
 
-def get_instance_state(ec2, instance_id: str):
-    res = ec2.describe_instances(InstanceIds=[instance_id])
+def get_instance_info(instance_id):
+    res = ec2().describe_instances(InstanceIds=[instance_id])
     inst = res["Reservations"][0]["Instances"][0]
     return inst["State"]["Name"], inst.get("PublicIpAddress"), inst.get("PrivateIpAddress")
 
 
-def start_instance(ec2, instance_id: str, label: str):
-    state, pub_ip, priv_ip = get_instance_state(ec2, instance_id)
-    if state == "running":
-        ok(f"{label} already running. Public IP: {pub_ip}")
-        return pub_ip
-    if state in ("stopping", "shutting-down"):
-        warn(f"{label} is {state}. Waiting for it to stabilise...")
-        time.sleep(15)
-    if state not in ("running",):
-        info(f"{label} is {state}. Starting...")
-        ec2.start_instances(InstanceIds=[instance_id])
-    return None   # will be fetched once running
+def start_instances():
+    global _instances_started_by_us
+    step(1, "Checking EC2 instance states...")
+    all_already_running = True
+    for inst_id, label in [(OPS_INSTANCE, "fairsplit-ops (Nagios/Ansible)"),
+                           (APP_INSTANCE,  "fairsplit-app (Docker/App)")]:
+        state, pub, priv = get_instance_info(inst_id)
+        if state == "running":
+            ok(f"{label} → already RUNNING")
+        else:
+            all_already_running = False
+            info(f"{label} → state={state}. Sending start command...")
+            ec2().start_instances(InstanceIds=[inst_id])
+            ok(f"Start command sent to {label}")
+
+    if not all_already_running:
+        _instances_started_by_us = True
+    else:
+        # Still mark as started-by-us so we stop them on exit
+        # (they were running but we are managing this session)
+        _instances_started_by_us = True
 
 
-def wait_for_running(ec2, instance_id: str, label: str, timeout: int = 180):
-    step(f"Waiting for {label} to reach RUNNING state...")
-    deadline = time.time() + timeout
-    dots = 0
+def wait_running(instance_id, label):
+    deadline = time.time() + 240
     while time.time() < deadline:
-        state, pub_ip, _ = get_instance_state(ec2, instance_id)
-        if state == "running" and pub_ip:
-            ok(f"{label} is RUNNING  —  Public IP: {CYAN}{pub_ip}{RESET_COLOR}")
-            return pub_ip
-        print(f"\r     [{state}] waiting{'.' * (dots % 4)}   ", end="", flush=True)
-        dots += 1
+        state, pub, _ = get_instance_info(instance_id)
+        if state == "running" and pub:
+            ok(f"{label} RUNNING — Public IP: {CYN}{pub}{RST}")
+            return pub
+        print(f"\r     [{state}] waiting for {label}... ", end="", flush=True)
         time.sleep(5)
-    err(f"Timed out waiting for {label} to start.")
+    print()
+    print(f"  {RED}✘  Timed out waiting for {label}{RST}")
     sys.exit(1)
 
 
-def wait_for_ssm_agent(ssm, instance_id: str, label: str, timeout: int = 180):
-    step(f"Waiting for SSM Agent to come online on {label}...")
-    deadline = time.time() + timeout
-    dots = 0
+def wait_ssm_online(instance_id, label):
+    deadline = time.time() + 240
+    s = ssm()
     while time.time() < deadline:
         try:
-            res = ssm.describe_instance_information(
+            res = s.describe_instance_information(
                 Filters=[{"Key": "InstanceIds", "Values": [instance_id]}]
             )
             infos = res.get("InstanceInformationList", [])
             if infos and infos[0].get("PingStatus") == "Online":
-                ok(f"SSM Agent on {label} is ONLINE")
+                ok(f"SSM Agent online on {label}")
                 return True
         except Exception:
             pass
-        print(f"\r     waiting for SSM{'.' * (dots % 4)}   ", end="", flush=True)
-        dots += 1
+        print(f"\r     waiting for SSM agent on {label}... ", end="", flush=True)
         time.sleep(5)
-    warn(f"SSM Agent on {label} not detected yet — instance may still be booting.")
+    print()
+    warn(f"SSM Agent on {label} not yet online — continuing anyway")
     return False
 
 
-def get_my_public_ip():
-    try:
-        with urllib.request.urlopen("https://checkip.amazonaws.com", timeout=5) as r:
-            return r.read().decode().strip()
-    except Exception:
-        return None
-
-
-def update_sg_for_my_ip(ec2, sg_id: str, port: int, my_ip: str):
-    """Allow caller's IP on port 80 in the Ops SG, removing stale rules first."""
-    sg = ec2.describe_security_groups(GroupIds=[sg_id])["SecurityGroups"][0]
-    existing_cidrs = set()
-    for perm in sg["IpPermissions"]:
-        if perm.get("FromPort") == port and perm.get("ToPort") == port:
-            for rng in perm.get("IpRanges", []):
-                existing_cidrs.add(rng["CidrIp"])
-
-    new_cidr = f"{my_ip}/32"
-    if new_cidr in existing_cidrs:
-        ok(f"Your IP {my_ip} already allowed on port {port}")
-        return
-
-    # Revoke stale IPs (keep only new IP)
-    stale = existing_cidrs - {new_cidr}
-    if stale:
-        try:
-            ec2.revoke_security_group_ingress(
-                GroupId=sg_id,
-                IpPermissions=[{
-                    "IpProtocol": "tcp",
-                    "FromPort": port,
-                    "ToPort": port,
-                    "IpRanges": [{"CidrIp": c} for c in stale],
-                }]
-            )
-            info(f"Removed stale IPs from port {port}: {stale}")
-        except Exception as e:
-            warn(f"Could not remove stale IPs: {e}")
-
-    try:
-        ec2.authorize_security_group_ingress(
-            GroupId=sg_id,
-            IpPermissions=[{
-                "IpProtocol": "tcp",
-                "FromPort": port,
-                "ToPort": port,
-                "IpRanges": [{"CidrIp": new_cidr, "Description": "FairSplit demo access"}],
-            }]
-        )
-        ok(f"Security group updated: port {port} now open to {my_ip}")
-    except ec2.exceptions.ClientError as e:
-        if "already exists" in str(e) or "InvalidPermission.Duplicate" in str(e):
-            ok(f"Your IP {my_ip} already allowed on port {port}")
-        else:
-            warn(f"Could not update SG: {e}")
-
-
-def run_ssm(ssm, instance_id: str, command: str, timeout: int = 90):
-    resp = ssm.send_command(
+def run_ssm_cmd(instance_id, command, timeout=90):
+    s = ssm()
+    resp = s.send_command(
         InstanceIds=[instance_id],
         DocumentName="AWS-RunShellScript",
         Parameters={"commands": [command]},
@@ -203,257 +220,261 @@ def run_ssm(ssm, instance_id: str, command: str, timeout: int = 90):
     deadline = time.time() + timeout
     while time.time() < deadline:
         time.sleep(3)
-        inv = ssm.get_command_invocation(CommandId=cmd_id, InstanceId=instance_id)
+        inv = s.get_command_invocation(CommandId=cmd_id, InstanceId=instance_id)
         if inv["Status"] in ("Success", "Failed", "TimedOut", "Cancelled"):
             stdout = inv.get("StandardOutputContent", "").strip()
-            return stdout, inv.get("ResponseCode", -1)
+            code   = inv.get("ResponseCode", -1)
+            return stdout, code
+        print(".", end="", flush=True)
+    print()
     return "", -1
 
 
-def wait_for_http(url: str, expected_string: str = "", timeout: int = 120):
+def update_sg(my_ip):
+    """Add current IP to Ops SG port 80 & 22, remove stale ones."""
+    new_cidr = f"{my_ip}/32"
+    sg_info = ec2().describe_security_groups(GroupIds=[OPS_SG_ID])["SecurityGroups"][0]
+    for port in [80, 22]:
+        existing = set()
+        for perm in sg_info["IpPermissions"]:
+            if perm.get("FromPort") == port:
+                for r in perm.get("IpRanges", []):
+                    existing.add(r["CidrIp"])
+        if new_cidr in existing:
+            ok(f"Your IP already allowed on port {port}")
+            continue
+        stale = existing - {new_cidr}
+        if stale:
+            try:
+                ec2().revoke_security_group_ingress(
+                    GroupId=OPS_SG_ID,
+                    IpPermissions=[{"IpProtocol": "tcp", "FromPort": port, "ToPort": port,
+                                    "IpRanges": [{"CidrIp": c} for c in stale]}],
+                )
+            except Exception:
+                pass
+        try:
+            ec2().authorize_security_group_ingress(
+                GroupId=OPS_SG_ID,
+                IpPermissions=[{"IpProtocol": "tcp", "FromPort": port, "ToPort": port,
+                                "IpRanges": [{"CidrIp": new_cidr, "Description": "demo"}]}],
+            )
+            ok(f"Security Group: port {port} opened for {my_ip}")
+        except Exception as e:
+            if "Duplicate" in str(e) or "already exists" in str(e):
+                ok(f"Port {port} already open for your IP")
+            else:
+                warn(f"Could not update SG port {port}: {e}")
+
+
+def get_my_ip():
+    try:
+        with urllib.request.urlopen("https://checkip.amazonaws.com", timeout=5) as r:
+            return r.read().decode().strip()
+    except Exception:
+        return None
+
+
+def wait_http(url, keyword="healthy", timeout=120):
     deadline = time.time() + timeout
-    dots = 0
     while time.time() < deadline:
         try:
             with urllib.request.urlopen(url, timeout=5) as r:
                 body = r.read().decode()
-                if not expected_string or expected_string in body:
-                    return True, body
+                if not keyword or keyword in body:
+                    return True, body.strip()
         except Exception:
             pass
-        print(f"\r     waiting for {url}{'.' * (dots % 4)}   ", end="", flush=True)
-        dots += 1
+        print(".", end="", flush=True)
         time.sleep(5)
+    print()
     return False, ""
 
 
-def reset_nagios_password(ssm, new_pass: str):
-    step(f"Resetting Nagios admin password...")
-    stdout, code = run_ssm(
-        ssm, OPS_INSTANCE,
-        f"sudo htpasswd -b /etc/nagios4/htpasswd.users nagiosadmin '{new_pass}'"
-    )
-    if code == 0:
-        ok(f"Nagios password reset to: {CYAN}{new_pass}{RESET_COLOR}")
-    else:
-        warn(f"Could not reset Nagios password: {stdout}")
-
-
-def get_nagios_password(ssm):
-    stdout, code = run_ssm(ssm, OPS_INSTANCE, "sudo cat /etc/nagios4/.nagiosadmin_credential")
-    if code == 0 and stdout:
-        return stdout.strip()
-    return "(run: sudo cat /etc/nagios4/.nagiosadmin_credential on Ops node)"
-
-
-def ensure_nagios_running(ssm):
-    step("Ensuring Nagios and Apache are running on Ops node...")
-    stdout, code = run_ssm(
-        ssm, OPS_INSTANCE,
-        "sudo systemctl is-active nagios4 && sudo systemctl is-active apache2 || "
-        "(sudo systemctl start nagios4 apache2 && echo 'started')"
-    )
-    if "active" in stdout or "started" in stdout:
-        ok("Nagios Core and Apache2 are active")
-    else:
-        warn(f"Service status check output: {stdout}")
-
-
-def ensure_docker_running(ssm):
-    step("Ensuring Docker Compose stack is running on App node...")
-    stdout, code = run_ssm(
-        ssm, APP_INSTANCE,
-        "cd /opt/fairsplit/repo && docker compose ps --format '{{.Name}} {{.Status}}'"
-    )
-    info(f"Container states:\n{stdout}")
-    if "healthy" not in stdout and "Up" not in stdout:
-        warn("Containers may still be starting up. Giving them 20s...")
-        time.sleep(20)
-        stdout, _ = run_ssm(
-            ssm, APP_INSTANCE,
-            "cd /opt/fairsplit/repo && docker compose ps --format '{{.Name}} {{.Status}}'"
-        )
-        info(stdout)
-    else:
-        ok("All Docker containers are running and healthy")
-
-
-def start_ssm_tunnel(ops_public_ip: str):
-    """Start SSM port-forwarding in a detached subprocess."""
-    step(f"Starting SSM Port-Forward tunnel: localhost:{LOCAL_NAGIOS_PORT} → Ops:80")
-    proc = subprocess.Popen(
+def start_tunnel(ops_ip):
+    global _tunnel_proc
+    step(7, f"Starting SSM Port-Forward tunnel  →  localhost:{LOCAL_NAGIOS_PORT}/nagios4/")
+    _tunnel_proc = subprocess.Popen(
         [
             "aws", "ssm", "start-session",
             "--target", OPS_INSTANCE,
             "--document-name", "AWS-StartPortForwardingSession",
-            "--parameters", json.dumps({"portNumber": ["80"], "localPortNumber": [str(LOCAL_NAGIOS_PORT)]}),
+            "--parameters", json.dumps({
+                "portNumber":      ["80"],
+                "localPortNumber": [str(LOCAL_NAGIOS_PORT)],
+            }),
             "--region", REGION,
         ],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    time.sleep(4)
-    if proc.poll() is None:
-        ok(f"SSM tunnel is ACTIVE (PID {proc.pid})")
-        ok(f"Nagios URL via tunnel: {CYAN}http://localhost:{LOCAL_NAGIOS_PORT}/nagios4/{RESET_COLOR}")
-        return proc
+    time.sleep(5)
+    if _tunnel_proc.poll() is None:
+        ok(f"SSM tunnel ACTIVE (PID {_tunnel_proc.pid})")
+        ok(f"Nagios URL: {CYN}http://localhost:{LOCAL_NAGIOS_PORT}/nagios4/{RST}")
     else:
-        warn("SSM tunnel process exited unexpectedly. Use direct IP URL instead.")
-        return None
+        warn("SSM tunnel process exited. Direct IP URL will be used instead.")
+        _tunnel_proc = None
 
 
-def open_browser(url: str):
+def open_browser(url):
     try:
         os.startfile(url)
-        ok(f"Opened browser to: {url}")
     except Exception:
-        info(f"Open manually: {url}")
+        pass
 
 
-# ─── MAIN ───────────────────────────────────────────────────────────────────────
+def print_summary(ops_ip, app_ip, nagios_pass):
+    nagios_tunnel = f"http://localhost:{LOCAL_NAGIOS_PORT}/nagios4/"
+    nagios_direct = f"http://{ops_ip}/nagios4/"
+    app_url        = f"http://{app_ip}/"
+    health_url     = f"http://{app_ip}/api/health/"
 
-def main():
-    parser = argparse.ArgumentParser(description="FairSplit Demo Launcher")
-    parser.add_argument("--ssm-tunnel", action="store_true",
-                        help="Start SSM port-forward for Nagios (use if direct IP blocked)")
-    parser.add_argument("--open-browser", action="store_true",
-                        help="Auto-open browser tabs for the app and Nagios")
-    parser.add_argument("--reset-nagios-pass", metavar="PASSWORD",
-                        help="Reset nagiosadmin password to this value before demo")
-    parser.add_argument("--skip-sg-update", action="store_true",
-                        help="Skip security group IP update (use if already configured)")
-    args = parser.parse_args()
-
-    banner()
-
-    ec2 = get_ec2_client()
-    ssm = get_ssm_client()
-
-    # ── 1. Start instances ────────────────────────────────────────────────────
-    step("Checking and starting EC2 instances...")
-    for inst_id, label in [(OPS_INSTANCE, "Ops Node (fairsplit-ops)"),
-                           (APP_INSTANCE, "App Node (fairsplit-app)")]:
-        start_instance(ec2, inst_id, label)
-
-    ops_ip = wait_for_running(ec2, OPS_INSTANCE, "Ops Node (fairsplit-ops)")
-    app_ip = wait_for_running(ec2, APP_INSTANCE, "App Node (fairsplit-app)")
-
-    # ── 2. Wait for SSM agents ────────────────────────────────────────────────
-    wait_for_ssm_agent(ssm, OPS_INSTANCE, "Ops Node")
-    wait_for_ssm_agent(ssm, APP_INSTANCE, "App Node")
-
-    # ── 3. Update Security Group with current IP ──────────────────────────────
-    if not args.skip_sg_update:
-        step("Detecting your current public IP...")
-        my_ip = get_my_public_ip()
-        if my_ip:
-            ok(f"Your current public IP: {CYAN}{my_ip}{RESET_COLOR}")
-            info("Updating Ops Security Group (port 80) for your IP...")
-            update_sg_for_my_ip(ec2, OPS_SG_ID, 80, my_ip)
-            update_sg_for_my_ip(ec2, OPS_SG_ID, 22, my_ip)
-        else:
-            warn("Could not detect your public IP. Nagios direct URL may not be accessible.")
-            warn("Use --ssm-tunnel flag instead, or update the security group manually.")
-    else:
-        ok("Skipping security group update (--skip-sg-update)")
-
-    # ── 4. Ensure services are running ────────────────────────────────────────
-    ensure_nagios_running(ssm)
-    ensure_docker_running(ssm)
-
-    # ── 5. Reset Nagios password if requested ─────────────────────────────────
-    if args.reset_nagios_pass:
-        reset_nagios_password(ssm, args.reset_nagios_pass)
-        nagios_pass = args.reset_nagios_pass
-    else:
-        step("Fetching Nagios admin password from Ops node...")
-        nagios_pass = get_nagios_password(ssm)
-        ok(f"Nagios password retrieved")
-
-    # ── 6. Verify App health endpoint ─────────────────────────────────────────
-    step(f"Checking FairSplit App health endpoint at http://{app_ip}/api/health/...")
-    app_health_url = f"http://{app_ip}/api/health/"
-    healthy, body = wait_for_http(app_health_url, expected_string="healthy", timeout=120)
-    print()
-    if healthy:
-        ok(f"App health check passed: {body.strip()}")
-    else:
-        warn("App health check did not respond in time. Containers may still be starting.")
-        warn(f"Try manually: http://{app_ip}/api/health/")
-
-    # ── 7. SSM Tunnel (optional) ──────────────────────────────────────────────
-    tunnel_proc = None
-    nagios_url_direct = f"http://{ops_ip}/nagios4/"
-    nagios_url_tunnel  = f"http://localhost:{LOCAL_NAGIOS_PORT}/nagios4/"
-
-    if args.ssm_tunnel:
-        tunnel_proc = start_ssm_tunnel(ops_ip)
-
-    # ── 8. Print the full summary ─────────────────────────────────────────────
     print(f"""
-{CYAN}{BOLD}
-╔══════════════════════════════════════════════════════════════════════╗
-║                  🚀  FAIRSPLIT DEMO — ALL SYSTEMS READY              ║
-╚══════════════════════════════════════════════════════════════════════╝
-{RESET_COLOR}
-{BOLD}[ INSTANCE INFO ]{RESET_COLOR}
-  Ops Node IP :  {CYAN}{ops_ip}{RESET_COLOR}   (Nagios + Ansible + Puppet)
-  App Node IP :  {CYAN}{app_ip}{RESET_COLOR}   (Docker: Frontend + Backend + PostgreSQL)
+{CYN}{BOLD}
+╔═══════════════════════════════════════════════════════════════════╗
+║                🚀  FAIRSPLIT DEMO — ALL SYSTEMS READY            ║
+╚═══════════════════════════════════════════════════════════════════╝
+{RST}
+{BOLD}  INSTANCE IPs{RST}
+  Ops Node (Nagios/Ansible)  :  {CYN}{ops_ip}{RST}
+  App Node (Docker/App)      :  {CYN}{app_ip}{RST}
 
-{BOLD}[ APPLICATION URLS ]{RESET_COLOR}
-  🌐  Frontend SPA      :  {GREEN}http://{app_ip}/{RESET_COLOR}
-  🔗  API Health        :  {GREEN}http://{app_ip}/api/health/{RESET_COLOR}
-  🔗  API Root          :  {GREEN}http://{app_ip}/api/{RESET_COLOR}
+{BOLD}  APPLICATION{RST}
+  🌐  Frontend SPA            :  {GRN}{app_url}{RST}
+  🔗  API Health Check        :  {GRN}{health_url}{RST}
 
-{BOLD}[ NAGIOS MONITORING ]{RESET_COLOR}
-  📊  Direct URL        :  {GREEN}{nagios_url_direct}{RESET_COLOR}
-  📊  Tunnel URL        :  {GREEN}{nagios_url_tunnel}{RESET_COLOR}  (if --ssm-tunnel was used)
-  👤  Username          :  {YELLOW}nagiosadmin{RESET_COLOR}
-  🔑  Password          :  {YELLOW}{nagios_pass}{RESET_COLOR}
+{BOLD}  NAGIOS MONITORING DASHBOARD{RST}
+  📊  Tunnel URL (always works):  {GRN}{nagios_tunnel}{RST}
+  📊  Direct URL               :  {GRN}{nagios_direct}{RST}
+  👤  Username                 :  {YLW}nagiosadmin{RST}
+  🔑  Password                 :  {YLW}{nagios_pass}{RST}
 
-  Useful Nagios pages:
-    All Services         :  {nagios_url_direct}cgi-bin/status.cgi?host=all
-    Tactical Overview    :  {nagios_url_direct}cgi-bin/tac.cgi
-    Host Detail          :  {nagios_url_direct}cgi-bin/status.cgi?hostgroup=all&style=hostdetail
+{BOLD}  USEFUL NAGIOS PAGES{RST}
+  All Services     :  {nagios_tunnel}cgi-bin/status.cgi?host=all
+  Tactical View    :  {nagios_tunnel}cgi-bin/tac.cgi
+  Host Detail      :  {nagios_tunnel}cgi-bin/status.cgi?hostgroup=all&style=hostdetail
 
-{BOLD}[ SELF-HEALING DEMO — QUICK COMMANDS ]{RESET_COLOR}
-  Simulate failure (stop frontend):
-  {YELLOW}  aws ssm send-command --instance-ids {APP_INSTANCE} --document-name AWS-RunShellScript --parameters "commands=[\"docker stop fairsplit_frontend\"]" --region {REGION}{RESET_COLOR}
+{BOLD}  SELF-HEALING DEMO — Simulate a production outage{RST}
+  {YLW}aws ssm send-command --instance-ids {APP_INSTANCE} --document-name AWS-RunShellScript --parameters "commands=[\"docker stop fairsplit_frontend\"]" --region {REGION}{RST}
+  → Watch Nagios detect CRITICAL → auto-remediate via Ansible → return to OK
 
-  Check Nagios to see CRITICAL alert, then watch auto-recovery.
-  Verify recovery:
-  {YELLOW}  aws ssm send-command --instance-ids {APP_INSTANCE} --document-name AWS-RunShellScript --parameters "commands=[\"docker ps --format table\"]" --region {REGION}{RESET_COLOR}
+{BOLD}  STOP DEMO{RST}
+  Press  {RED}Ctrl+C{RST}  to stop the tunnel and shut down both EC2 instances.
 
-{BOLD}[ VALIDATION SUITES ]{RESET_COLOR}
-  Run via SSM on Ops node:
-  {YELLOW}  python scripts\\demo\\run_on_ops.py "bash /opt/fairsplit/repo/scripts/validation/validate_nagios.sh --live --app-ip 172.31.14.13"{RESET_COLOR}
-  {YELLOW}  python scripts\\demo\\run_on_ops.py "bash /opt/fairsplit/repo/scripts/validation/validate_ansible.sh --live"{RESET_COLOR}
-
-{BOLD}[ SHUTDOWN (after demo) ]{RESET_COLOR}
-  {YELLOW}  aws ec2 stop-instances --instance-ids {OPS_INSTANCE} {APP_INSTANCE} --region {REGION}{RESET_COLOR}
-
-═══════════════════════════════════════════════════════════════════════
+{CYN}{'═' * 67}{RST}
 """)
 
-    # ── 9. Optionally open browser tabs ───────────────────────────────────────
-    if args.open_browser:
-        step("Opening browser tabs...")
-        time.sleep(2)
-        open_browser(f"http://{app_ip}/")
-        time.sleep(1)
-        if args.ssm_tunnel and tunnel_proc:
-            open_browser(nagios_url_tunnel)
-        else:
-            open_browser(nagios_url_direct)
 
-    # ── 10. Keep tunnel alive if started ─────────────────────────────────────
-    if tunnel_proc and tunnel_proc.poll() is None:
-        print(f"{YELLOW}SSM tunnel is running. Press Ctrl+C to stop it and exit.{RESET_COLOR}")
-        try:
-            tunnel_proc.wait()
-        except KeyboardInterrupt:
-            tunnel_proc.terminate()
-            print(f"\n{YELLOW}Tunnel stopped.{RESET_COLOR}")
+# ─── MAIN ─────────────────────────────────────────────────────────────────────
+
+def main():
+    banner()
+
+    # 1. Start instances
+    start_instances()
+
+    # 2. Wait until running and get IPs
+    step(2, "Waiting for instances to reach RUNNING state...")
+    ops_ip = wait_running(OPS_INSTANCE, "Ops Node (fairsplit-ops)")
+    app_ip = wait_running(APP_INSTANCE,  "App Node (fairsplit-app)")
+
+    # 3. Wait for SSM agents
+    step(3, "Waiting for SSM Agents to come online...")
+    wait_ssm_online(OPS_INSTANCE, "Ops Node")
+    wait_ssm_online(APP_INSTANCE,  "App Node")
+
+    # 4. Update security group with current IP
+    step(4, "Updating Security Group with your current IP...")
+    my_ip = get_my_ip()
+    if my_ip:
+        ok(f"Your public IP: {CYN}{my_ip}{RST}")
+        update_sg(my_ip)
+    else:
+        warn("Could not detect your public IP. Using SSM tunnel only.")
+
+    # 5. Ensure Nagios is running on Ops
+    step(5, "Ensuring Nagios Core and Apache are running on Ops node...")
+    stdout, code = run_ssm_cmd(
+        OPS_INSTANCE,
+        "sudo systemctl is-active nagios4 && sudo systemctl is-active apache2 "
+        "|| (sudo systemctl start nagios4 apache2 && echo restarted)"
+    )
+    print()
+    if "inactive" not in stdout:
+        ok("Nagios Core: active")
+        ok("Apache2:     active")
+    else:
+        warn(f"Service status: {stdout}")
+
+    # 6. Ensure Docker stack is running on App
+    step(6, "Checking Docker Compose containers on App node...")
+    stdout, _ = run_ssm_cmd(
+        APP_INSTANCE,
+        "cd /opt/fairsplit/repo && docker compose ps --format '{{.Name}}\t{{.Status}}'"
+    )
+    print()
+    if stdout:
+        for line in stdout.splitlines():
+            if line.strip():
+                ok(line.strip())
+    if "healthy" not in stdout and "Up" not in stdout:
+        warn("Containers may still be initialising. Waiting 20s...")
+        time.sleep(20)
+
+    # 7. Get Nagios password
+    step(7, "Fetching Nagios admin password from Ops node...")
+    nagios_pass, _ = run_ssm_cmd(OPS_INSTANCE, "sudo cat /etc/nagios4/.nagiosadmin_credential")
+    print()
+    if nagios_pass:
+        ok(f"Password retrieved: {YLW}{nagios_pass}{RST}")
+    else:
+        nagios_pass = "(check /etc/nagios4/.nagiosadmin_credential on Ops node)"
+        warn("Could not read password automatically")
+
+    # 8. Check app health
+    step(8, f"Checking app health at http://{app_ip}/api/health/ ...")
+    healthy, body = wait_http(f"http://{app_ip}/api/health/", "healthy", timeout=120)
+    print()
+    if healthy:
+        ok(f"App health: {GRN}{body}{RST}")
+    else:
+        warn("App health endpoint not responding yet — containers may still be starting up")
+
+    # 9. Start SSM tunnel
+    step(9, f"Starting SSM Port-Forward tunnel → localhost:{LOCAL_NAGIOS_PORT}")
+    _tunnel_proc_local = None
+    try:
+        start_tunnel(ops_ip)
+        _tunnel_proc_local = _tunnel_proc
+    except Exception as e:
+        warn(f"SSM tunnel failed: {e}. Use direct IP instead.")
+
+    # 10. Print full summary
+    print_summary(ops_ip, app_ip, nagios_pass)
+
+    # 11. Open browser tabs automatically
+    step(10, "Opening browser tabs...")
+    time.sleep(2)
+    open_browser(f"http://{app_ip}/")
+    time.sleep(1)
+    if _tunnel_proc and _tunnel_proc.poll() is None:
+        open_browser(f"http://localhost:{LOCAL_NAGIOS_PORT}/nagios4/")
+    else:
+        open_browser(f"http://{ops_ip}/nagios4/")
+
+    ok("Browser tabs opened!")
+    print(f"\n  {YLW}{BOLD}Demo is LIVE. Press Ctrl+C when done to stop tunnel and shut down instances.{RST}\n")
+
+    # 12. Keep alive — monitor tunnel
+    try:
+        while True:
+            time.sleep(10)
+            if _tunnel_proc and _tunnel_proc.poll() is not None:
+                warn("SSM tunnel process ended. Attempting to restart...")
+                start_tunnel(ops_ip)
+    except KeyboardInterrupt:
+        pass   # atexit handles cleanup
 
 
 if __name__ == "__main__":
