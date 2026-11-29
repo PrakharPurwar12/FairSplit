@@ -167,7 +167,17 @@ def start_instances():
         state, pub, priv = get_instance_info(inst_id)
         if state == "running":
             ok(f"{label} → already RUNNING")
+        elif state == "pending":
+            info(f"{label} → already starting (state=pending)...")
         else:
+            if state == "stopping":
+                info(f"{label} → currently stopping, waiting for it to finish stopping...")
+                deadline = time.time() + 180
+                while state == "stopping" and time.time() < deadline:
+                    print(f"\r     [stopping] waiting for {label} to stop... ", end="", flush=True)
+                    time.sleep(5)
+                    state, pub, priv = get_instance_info(inst_id)
+                print()
             info(f"{label} → state={state}. Sending start command...")
             ec2().start_instances(InstanceIds=[inst_id])
             ok(f"Start command sent to {label}")
