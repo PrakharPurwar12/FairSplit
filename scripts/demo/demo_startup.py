@@ -400,6 +400,8 @@ def print_summary(ops_ip, app_ip, nagios_pass):
   🌐  Localhost URL (1-click) :  {GRN}{app_local}{RST}
   🌐  Public IP URL           :  {GRN}{app_direct}{RST}
   🔗  API Health Check        :  {GRN}{app_local}api/health/{RST}
+  👤  Manager Username        :  {YLW}prakhar12{RST} (or any registered manager)
+  💾  Data Persistence        :  {GRN}PostgreSQL volume persistent (data never erased){RST}
 
 {BOLD}  NAGIOS MONITORING DASHBOARD{RST}
   📊  Main Dashboard (Sidebar):  {GRN}{nagios_local}{RST}
@@ -476,8 +478,21 @@ def main():
             if line.strip():
                 ok(line.strip())
 
+    # 7b. Ensure demo projects/tasks are present (idempotent — never erases existing data)
+    step(8, "Verifying demo projects and tasks (preserves existing data)...")
+    seed_out, seed_err, seed_code = run_ssm_cmd(
+        APP_INSTANCE,
+        "docker exec fairsplit_backend python manage.py seed_demo_data",
+        timeout=60,
+    )
+    print()
+    if seed_code == 0 and seed_out:
+        ok(seed_out.splitlines()[-1])
+    elif seed_err:
+        warn(f"Seed check note: {seed_err}")
+
     # 8. Get Nagios password
-    step(8, "Fetching Nagios admin password from Ops node...")
+    step(9, "Fetching Nagios admin password from Ops node...")
     nagios_pass, _, _ = run_ssm_cmd(OPS_INSTANCE, "sudo cat /etc/nagios4/.nagiosadmin_credential")
     print()
     if nagios_pass:
@@ -487,7 +502,7 @@ def main():
         warn("Could not read password automatically")
 
     # 9. Check app health
-    step(9, f"Checking app health at http://{app_ip}/api/health/ ...")
+    step(10, f"Checking app health at http://{app_ip}/api/health/ ...")
     healthy, body = wait_http(f"http://{app_ip}/api/health/", "healthy", timeout=120)
     print()
     if healthy:
@@ -496,7 +511,7 @@ def main():
         warn("App health endpoint not responding yet — containers may still be starting up")
 
     # 10. Start BOTH SSM tunnels (App localhost:8080 & Nagios localhost:8081)
-    step(10, "Starting SSM Port-Forward tunnels...")
+    step(11, "Starting SSM Port-Forward tunnels...")
     _app_tunnel    = start_ssm_tunnel(APP_INSTANCE, 80, LOCAL_APP_PORT,    "App")
     _nagios_tunnel = start_ssm_tunnel(OPS_INSTANCE, 80, LOCAL_NAGIOS_PORT, "Nagios")
 
@@ -504,7 +519,7 @@ def main():
     print_summary(ops_ip, app_ip, nagios_pass)
 
     # 12. Open browser tabs automatically
-    step(11, "Opening browser tabs...")
+    step(12, "Opening browser tabs...")
     time.sleep(1)
     if is_port_in_use(LOCAL_APP_PORT):
         open_browser(f"http://localhost:{LOCAL_APP_PORT}/")
