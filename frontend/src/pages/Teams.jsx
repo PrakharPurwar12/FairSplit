@@ -27,6 +27,7 @@ import {
   MailX,
   CheckCircle2,
   ShieldAlert,
+  Copy,
   X
 } from 'lucide-react';
 import ProjectService from '../services/project.service';
@@ -706,7 +707,11 @@ const Teams = () => {
 
       const emailSent = (res?.email_sent !== false) && (res?.data?.email_sent !== false);
       if (!emailSent) {
-        showToast('Invitation created successfully, but the email could not be delivered.', 'warning');
+        showToast(
+          `Invitation saved for ${inviteEmail.trim()}! Copy the invite link below or let them register/sign in with that email to auto-join.`,
+          'warning'
+        );
+        setActiveDirectoryTab('invitations');
       } else {
         showToast(`Invitation email sent to ${inviteEmail.trim()}!`);
       }
@@ -1150,50 +1155,65 @@ const Teams = () => {
                       )}
                     </div>
 
-                    {/* Actions: Resend & Cancel */}
+                    {/* Actions: Copy Link, Resend & Cancel */}
                     {isPendingOrOpened && isManagerOfInv(inv) && (() => {
                       const remainingCooldownSecs = getRemainingCooldown(inv);
                       const isCooldownActive = remainingCooldownSecs > 0;
+                      const inviteUrl = `${window.location.origin}/invite/${inv.invitation_token}`;
 
                       return (
-                        <div className="pt-3 border-t border-gray-100 dark:border-white/5 flex gap-2">
-                          <button
-                            disabled={isActionLoading || isCooldownActive}
-                            onClick={() => {
-                              console.log('[RESEND TRACE: ONCLICK FIRED] invitation:', inv);
-                              handleResendInvitation(inv);
-                            }}
-                            className={`flex-1 py-2 text-xs font-bold rounded-xl transition-all flex items-center justify-center gap-1.5 ${isCooldownActive
-                                ? 'bg-gray-100 dark:bg-white/5 text-gray-400 dark:text-gray-500 cursor-not-allowed border border-gray-200/50 dark:border-white/5'
-                                : 'bg-blue-50 hover:bg-blue-100 dark:bg-blue-950/30 dark:hover:bg-blue-900/50 text-blue-600 dark:text-blue-400 disabled:opacity-50'
-                              }`}
-                            title={isCooldownActive ? `Resend available in ${formatCooldownTime(remainingCooldownSecs)}` : 'Resend Email'}
-                          >
-                            {isActionLoading ? (
-                              <>
-                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                <span>Resending...</span>
-                              </>
-                            ) : isCooldownActive ? (
-                              <>
-                                <Clock className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                                <span>Resend in {formatCooldownTime(remainingCooldownSecs)}</span>
-                              </>
-                            ) : (
-                              <>
-                                <RotateCw className="w-3.5 h-3.5" />
-                                <span>Resend Email</span>
-                              </>
-                            )}
-                          </button>
-                          <button
-                            disabled={isActionLoading}
-                            onClick={() => handleCancelInvitation(inv)}
-                            className="py-2 px-3 bg-red-50 hover:bg-red-100 dark:bg-red-950/30 dark:hover:bg-red-900/50 text-red-600 dark:text-red-400 text-xs font-bold rounded-xl transition-colors flex items-center justify-center gap-1 disabled:opacity-50"
-                          >
-                            <XCircle className="w-3.5 h-3.5" />
-                            <span>Cancel</span>
-                          </button>
+                        <div className="pt-3 border-t border-gray-100 dark:border-white/5 space-y-2">
+                          <div className="flex gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                navigator.clipboard?.writeText(inviteUrl);
+                                showToast('Invitation link copied! Share it or let the user sign in with that email.');
+                              }}
+                              className="flex-1 py-2 px-3 bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/30 dark:hover:bg-emerald-900/50 text-emerald-700 dark:text-emerald-400 text-xs font-bold rounded-xl transition-colors flex items-center justify-center gap-1.5"
+                              title="Copy direct invitation link"
+                            >
+                              <Copy className="w-3.5 h-3.5" />
+                              <span>Copy Link</span>
+                            </button>
+                            <button
+                              disabled={isActionLoading || isCooldownActive}
+                              onClick={() => {
+                                console.log('[RESEND TRACE: ONCLICK FIRED] invitation:', inv);
+                                handleResendInvitation(inv);
+                              }}
+                              className={`flex-1 py-2 text-xs font-bold rounded-xl transition-all flex items-center justify-center gap-1.5 ${isCooldownActive
+                                  ? 'bg-gray-100 dark:bg-white/5 text-gray-400 dark:text-gray-500 cursor-not-allowed border border-gray-200/50 dark:border-white/5'
+                                  : 'bg-blue-50 hover:bg-blue-100 dark:bg-blue-950/30 dark:hover:bg-blue-900/50 text-blue-600 dark:text-blue-400 disabled:opacity-50'
+                                }`}
+                              title={isCooldownActive ? `Resend available in ${formatCooldownTime(remainingCooldownSecs)}` : 'Resend Email'}
+                            >
+                              {isActionLoading ? (
+                                <>
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  <span>Resending...</span>
+                                </>
+                              ) : isCooldownActive ? (
+                                <>
+                                  <Clock className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                                  <span>Resend in {formatCooldownTime(remainingCooldownSecs)}</span>
+                                </>
+                              ) : (
+                                <>
+                                  <RotateCw className="w-3.5 h-3.5" />
+                                  <span>Resend Email</span>
+                                </>
+                              )}
+                            </button>
+                            <button
+                              disabled={isActionLoading}
+                              onClick={() => handleCancelInvitation(inv)}
+                              className="py-2 px-3 bg-red-50 hover:bg-red-100 dark:bg-red-950/30 dark:hover:bg-red-900/50 text-red-600 dark:text-red-400 text-xs font-bold rounded-xl transition-colors flex items-center justify-center gap-1 disabled:opacity-50"
+                            >
+                              <XCircle className="w-3.5 h-3.5" />
+                              <span>Cancel</span>
+                            </button>
+                          </div>
                         </div>
                       );
                     })()}
