@@ -728,6 +728,12 @@ EMAIL_HOST_PASSWORD = config(
 )
 
 
+DEFAULT_FROM_EMAIL = config(
+    "DEFAULT_FROM_EMAIL",
+    default=EMAIL_HOST_USER or "FairSplit Team <noreply@fairsplit.local>",
+)
+
+
 # ============================================================
 # BREVO TRANSACTIONAL EMAIL
 # ============================================================

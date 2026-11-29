@@ -28,9 +28,42 @@ class EmailService:
         return default
 
     @classmethod
+    def _send_via_smtp(cls, to_email, subject, text_content, html_content=None, reply_to=None):
+        """Fallback delivery using Django SMTP backend (IPv4EmailBackend / Gmail SMTP)."""
+        from django.core.mail import EmailMultiAlternatives
+
+        smtp_user = cls.get_config_val("EMAIL_HOST_USER", getattr(settings, "EMAIL_HOST_USER", ""))
+        smtp_pass = cls.get_config_val("EMAIL_HOST_PASSWORD", getattr(settings, "EMAIL_HOST_PASSWORD", ""))
+        if not smtp_user or not smtp_pass:
+            raise EmailDeliveryError(
+                "Neither BREVO_API_KEY nor SMTP credentials (EMAIL_HOST_USER/EMAIL_HOST_PASSWORD) are configured."
+            )
+
+        from_email = cls.get_config_val(
+            "DEFAULT_FROM_EMAIL",
+            getattr(settings, "DEFAULT_FROM_EMAIL", f"FairSplit Team <{smtp_user}>"),
+        )
+        msg = EmailMultiAlternatives(
+            subject=subject,
+            body=text_content,
+            from_email=from_email,
+            to=[to_email],
+            reply_to=[reply_to] if reply_to else None,
+        )
+        if html_content:
+            msg.attach_alternative(html_content, "text/html")
+
+        sent_count = msg.send(fail_silently=False)
+        if sent_count < 1:
+            raise EmailDeliveryError(f"SMTP backend returned {sent_count} messages sent for {to_email}.")
+        logger.info(f"[SMTP SUCCESS] Sent email to {to_email} via {getattr(settings, 'EMAIL_HOST', 'smtp')}")
+        return True
+
+    @classmethod
     def send_email(cls, to_email, subject, text_content, html_content=None, recipient_name=None):
         """
-        Generic reusable method to send transactional emails via Brevo HTTPS API (v3).
+        Send transactional emails via Brevo HTTPS API (v3) if configured,
+        falling back to Django SMTP backend (IPv4EmailBackend) when Brevo key is absent.
         """
         api_key = cls.get_config_val("BREVO_API_KEY", getattr(settings, "BREVO_API_KEY", ""))
         sender_email = cls.get_config_val(
@@ -39,17 +72,15 @@ class EmailService:
         sender_name = cls.get_config_val("BREVO_SENDER_NAME", getattr(settings, "BREVO_SENDER_NAME", "FairSplit Team"))
 
         logger.info(
-            f"[BREVO SEND_EMAIL CALLED] "
+            f"[SEND_EMAIL CALLED] "
             f"Recipient: '{to_email}' | "
             f"Sender: '{sender_name} <{sender_email}>' | "
             f"Subject: '{subject}' | "
-            f"API Key Set?: {bool(api_key)}"
+            f"Brevo Key Set?: {bool(api_key)}"
         )
 
         if not api_key or api_key.strip() == "":
-            err_msg = "Brevo HTTP API is not configured (BREVO_API_KEY missing or empty)."
-            logger.error(f"[BREVO CONFIG ERROR] {err_msg} Cannot deliver email to {to_email}")
-            raise EmailDeliveryError(err_msg)
+            return cls._send_via_smtp(to_email, subject, text_content, html_content=html_content)
 
         brevo_url = "https://api.brevo.com/v3/smtp/email"
         headers = {
@@ -115,19 +146,14 @@ class EmailService:
         subject = f"Invitation: Join {invitation.project.title} on FairSplit"
 
         logger.info(
-            f"[BREVO EMAIL FUNCTION CALLED] "
+            f"[INVITE EMAIL FUNCTION CALLED] "
             f"InviteID: {invitation.id} | "
             f"Recipient: '{invitation.email}' | "
             f"Sender: '{sender_name} <{sender_email}>' | "
             f"Subject: '{subject}' | "
             f"Project: '{invitation.project.title}' | "
-            f"API Key Set?: {bool(api_key)}"
+            f"Brevo Key Set?: {bool(api_key)}"
         )
-
-        if not api_key or api_key.strip() == "":
-            err_msg = "Brevo HTTP API is not configured (BREVO_API_KEY missing or empty)."
-            logger.error(f"[BREVO CONFIG ERROR] {err_msg} Cannot deliver invite email to {invitation.email}")
-            raise EmailDeliveryError(err_msg)
 
         invite_link = f"{frontend_url}/invite/{invitation.invitation_token}"
         inviter_name = (
@@ -243,6 +269,15 @@ class EmailService:
         """
 
         sender_user_email = invitation.invited_by.email if invitation.invited_by and invitation.invited_by.email else ""
+
+        if not api_key or api_key.strip() == "":
+            return cls._send_via_smtp(
+                invitation.email,
+                subject,
+                plain_text,
+                html_content=html_content,
+                reply_to=sender_user_email or None,
+            )
 
         # Construct Brevo v3 Transactional Email Payload
         brevo_url = "https://api.brevo.com/v3/smtp/email"

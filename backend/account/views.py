@@ -32,6 +32,19 @@ class LogoutRateThrottle(UserRateThrottle):
 class ThrottledTokenObtainPairView(TokenObtainPairView):
     throttle_classes = [LoginRateThrottle]
 
+    def post(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            from project.services.invitation_service import InvitationService
+
+            InvitationService.process_pending_invitations_for_user(serializer.user)
+        except Exception:
+            pass
+
+        return Response(serializer.validated_data, status=status.HTTP_200_OK)
+
 
 class LogoutView(APIView):
     # AllowAny allows blacklisting refresh tokens even when the short-lived access token has already expired.
