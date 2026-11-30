@@ -40,19 +40,27 @@ echo.
 echo [3/4] Checking AWS credentials...
 aws sts get-caller-identity >nul 2>&1
 if errorlevel 1 (
-    echo.
-    echo   ERROR: AWS credentials not configured or expired.
-    echo   Run:  aws configure
-    pause & exit /b 1
+    aws sts get-caller-identity --no-verify-ssl >nul 2>&1
+    if errorlevel 1 (
+        echo.
+        echo   ERROR: AWS credentials not configured or expired.
+        echo   Run:  aws configure
+        pause & exit /b 1
+    )
+    echo         Credentials OK ^(SSL fallback^)
+) else (
+    echo         Credentials OK
 )
-echo         Credentials OK
 
 echo.
 echo [4/4] Checking boto3...
 python -c "import boto3" >nul 2>&1
 if errorlevel 1 (
     echo         Installing boto3...
-    pip install boto3 --quiet
+    pip install boto3 --quiet >nul 2>&1
+    if errorlevel 1 (
+        pip install boto3 --quiet --trusted-host pypi.org --trusted-host files.pythonhosted.org
+    )
 )
 echo         boto3 OK
 

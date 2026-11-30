@@ -27,12 +27,15 @@ import json
 import os
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import time
 import urllib.request
 
 import boto3
+from botocore.exceptions import ClientError, EndpointConnectionError, SSLError as BotoSSLError
+import urllib3
 
 # ─── CONFIG ───────────────────────────────────────────────────────────────────
 REGION            = "ap-south-1"
@@ -45,6 +48,8 @@ LOCAL_NAGIOS_PORT = 8081       # localhost tunnel -> Nagios
 
 # Global state (populated during startup, used by cleanup)
 _ec2_client      = None
+_ssm_client      = None
+_ssl_verify      = True
 _app_tunnel      = None
 _nagios_tunnel   = None
 _cleaned_up      = False
@@ -109,14 +114,14 @@ def _cleanup():
     print(f"╚══════════════════════════════════════════╝{RST}\n")
 
     # 1. Kill SSM tunnels
-    _stop_proc(_app_tunnel,    "App SSM tunnel (localhost:8080)")
-    _stop_proc(_nagios_tunnel, "Nagios SSM tunnel (localhost:8081)")
+    _stop_proc(_app_tunnel,    f"App SSM tunnel (localhost:{LOCAL_APP_PORT})")
+    _stop_proc(_nagios_tunnel, f"Nagios SSM tunnel (localhost:{LOCAL_NAGIOS_PORT})")
 
     # 2. Stop EC2 instances
     if _ec2_client is not None and _session_active:
         print(f"  {YLW}• Stopping EC2 instances (Ops + App)...{RST}")
         try:
-            _ec2_client.stop_instances(InstanceIds=[OPS_INSTANCE, APP_INSTANCE])
+            _aws_retry(lambda: ec2().stop_instances(InstanceIds=[OPS_INSTANCE, APP_INSTANCE]))
             print(f"  {GRN}✔  EC2 stop-instances command sent{RST}")
             print(f"  {CYN}    Ops Node : {OPS_INSTANCE}{RST}")
             print(f"  {CYN}    App Node : {APP_INSTANCE}{RST}")
@@ -142,19 +147,51 @@ except AttributeError:
 
 # ─── AWS HELPERS ──────────────────────────────────────────────────────────────
 
+def _enable_ssl_fallback():
+    global _ec2_client, _ssm_client, _ssl_verify
+    if _ssl_verify:
+        _ssl_verify = False
+        _ec2_client = None
+        _ssm_client = None
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+        warn("SSL proxy/self-signed cert detected — switching AWS requests to SSL fallback mode")
+
+
 def ec2():
     global _ec2_client
     if _ec2_client is None:
-        _ec2_client = boto3.client("ec2", region_name=REGION)
+        _ec2_client = boto3.client("ec2", region_name=REGION, verify=_ssl_verify)
     return _ec2_client
 
 
 def ssm():
-    return boto3.client("ssm", region_name=REGION)
+    global _ssm_client
+    if _ssm_client is None:
+        _ssm_client = boto3.client("ssm", region_name=REGION, verify=_ssl_verify)
+    return _ssm_client
+
+
+def _aws_retry(fn, attempts=3, delay=2):
+    last_err = None
+    for i in range(attempts):
+        try:
+            return fn()
+        except BotoSSLError as e:
+            last_err = e
+            _enable_ssl_fallback()
+        except (EndpointConnectionError, ClientError) as e:
+            last_err = e
+            if "SSL" in str(e) or "CERTIFICATE_VERIFY_FAILED" in str(e):
+                _enable_ssl_fallback()
+            elif i < attempts - 1:
+                time.sleep(delay * (i + 1))
+            else:
+                raise
+    raise last_err
 
 
 def get_instance_info(instance_id):
-    res = ec2().describe_instances(InstanceIds=[instance_id])
+    res = _aws_retry(lambda: ec2().describe_instances(InstanceIds=[instance_id]))
     inst = res["Reservations"][0]["Instances"][0]
     return inst["State"]["Name"], inst.get("PublicIpAddress"), inst.get("PrivateIpAddress")
 
@@ -179,7 +216,7 @@ def start_instances():
                     state, pub, priv = get_instance_info(inst_id)
                 print()
             info(f"{label} → state={state}. Sending start command...")
-            ec2().start_instances(InstanceIds=[inst_id])
+            _aws_retry(lambda: ec2().start_instances(InstanceIds=[inst_id]))
             ok(f"Start command sent to {label}")
     _session_active = True
 
@@ -200,11 +237,13 @@ def wait_running(instance_id, label):
 
 def wait_ssm_online(instance_id, label):
     deadline = time.time() + 240
-    s = ssm()
     while time.time() < deadline:
         try:
-            res = s.describe_instance_information(
-                Filters=[{"Key": "InstanceIds", "Values": [instance_id]}]
+            res = _aws_retry(
+                lambda: ssm().describe_instance_information(
+                    Filters=[{"Key": "InstanceIds", "Values": [instance_id]}]
+                ),
+                attempts=2,
             )
             infos = res.get("InstanceInformationList", [])
             if infos and infos[0].get("PingStatus") == "Online":
@@ -220,18 +259,30 @@ def wait_ssm_online(instance_id, label):
 
 
 def run_ssm_cmd(instance_id, command, timeout=120):
-    s = ssm()
-    resp = s.send_command(
-        InstanceIds=[instance_id],
-        DocumentName="AWS-RunShellScript",
-        Parameters={"commands": [command]},
-        TimeoutSeconds=timeout,
-    )
+    try:
+        resp = _aws_retry(
+            lambda: ssm().send_command(
+                InstanceIds=[instance_id],
+                DocumentName="AWS-RunShellScript",
+                Parameters={"commands": [command]},
+                TimeoutSeconds=timeout,
+            )
+        )
+    except Exception as e:
+        warn(f"SSM send_command failed: {e}")
+        return "", str(e), -1
+
     cmd_id = resp["Command"]["CommandId"]
     deadline = time.time() + timeout
     while time.time() < deadline:
         time.sleep(3)
-        inv = s.get_command_invocation(CommandId=cmd_id, InstanceId=instance_id)
+        try:
+            inv = _aws_retry(
+                lambda: ssm().get_command_invocation(CommandId=cmd_id, InstanceId=instance_id)
+            )
+        except Exception:
+            print(".", end="", flush=True)
+            continue
         if inv["Status"] in ("Success", "Failed", "TimedOut", "Cancelled"):
             stdout = inv.get("StandardOutputContent", "").strip()
             stderr = inv.get("StandardErrorContent", "").strip()
@@ -245,7 +296,11 @@ def run_ssm_cmd(instance_id, command, timeout=120):
 def update_sg(my_ip):
     """Add current IP to Ops SG port 80 & 22, remove stale ones."""
     new_cidr = f"{my_ip}/32"
-    sg_info = ec2().describe_security_groups(GroupIds=[OPS_SG_ID])["SecurityGroups"][0]
+    try:
+        sg_info = _aws_retry(lambda: ec2().describe_security_groups(GroupIds=[OPS_SG_ID]))["SecurityGroups"][0]
+    except Exception as e:
+        warn(f"Could not inspect Security Group: {e}")
+        return
     for port in [80, 22]:
         existing = set()
         for perm in sg_info["IpPermissions"]:
@@ -258,19 +313,19 @@ def update_sg(my_ip):
         stale = existing - {new_cidr}
         if stale:
             try:
-                ec2().revoke_security_group_ingress(
+                _aws_retry(lambda: ec2().revoke_security_group_ingress(
                     GroupId=OPS_SG_ID,
                     IpPermissions=[{"IpProtocol": "tcp", "FromPort": port, "ToPort": port,
                                     "IpRanges": [{"CidrIp": c} for c in stale]}],
-                )
+                ))
             except Exception:
                 pass
         try:
-            ec2().authorize_security_group_ingress(
+            _aws_retry(lambda: ec2().authorize_security_group_ingress(
                 GroupId=OPS_SG_ID,
                 IpPermissions=[{"IpProtocol": "tcp", "FromPort": port, "ToPort": port,
                                 "IpRanges": [{"CidrIp": new_cidr, "Description": "demo"}]}],
-            )
+            ))
             ok(f"Security Group: port {port} opened for {my_ip}")
         except Exception as e:
             if "Duplicate" in str(e) or "already exists" in str(e):
@@ -323,11 +378,17 @@ def sync_app_env_with_ip(app_ip):
 
 
 def get_my_ip():
-    try:
-        with urllib.request.urlopen("https://checkip.amazonaws.com", timeout=5) as r:
-            return r.read().decode().strip()
-    except Exception:
-        return None
+    unverified_ctx = ssl._create_unverified_context()
+    for url in ("https://checkip.amazonaws.com", "https://api.ipify.org"):
+        for ctx in (None, unverified_ctx):
+            try:
+                with urllib.request.urlopen(url, timeout=5, context=ctx) as r:
+                    ip = r.read().decode().strip()
+                    if ip:
+                        return ip
+            except Exception:
+                continue
+    return None
 
 
 def wait_http(url, keyword="healthy", timeout=120):
@@ -355,8 +416,9 @@ def start_ssm_tunnel(instance_id, remote_port, local_port, label):
     if is_port_in_use(local_port):
         warn(f"Port {local_port} already in use on localhost — reusing existing listener for {label}")
         return None
-    proc = subprocess.Popen(
-        [
+
+    def _launch(no_verify_ssl=False):
+        cmd = [
             "aws", "ssm", "start-session",
             "--target", instance_id,
             "--document-name", "AWS-StartPortForwardingSession",
@@ -365,21 +427,27 @@ def start_ssm_tunnel(instance_id, remote_port, local_port, label):
                 "localPortNumber": [str(local_port)],
             }),
             "--region", REGION,
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    # Wait up to 8s for local port to begin listening
-    for _ in range(16):
-        time.sleep(0.5)
-        if proc.poll() is not None:
-            warn(f"{label} SSM tunnel exited prematurely.")
-            return None
-        if is_port_in_use(local_port):
-            ok(f"{label} tunnel ACTIVE -> http://localhost:{local_port}/")
+        ]
+        if no_verify_ssl:
+            cmd.append("--no-verify-ssl")
+        return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    attempts = [not _ssl_verify] if not _ssl_verify else [False, True]
+    for no_verify in attempts:
+        proc = _launch(no_verify_ssl=no_verify)
+        # Wait up to 8s for local port to begin listening
+        for _ in range(16):
+            time.sleep(0.5)
+            if proc.poll() is not None:
+                break
+            if is_port_in_use(local_port):
+                ok(f"{label} tunnel ACTIVE -> http://localhost:{local_port}/")
+                return proc
+        if proc.poll() is None:
+            ok(f"{label} tunnel started (PID {proc.pid})")
             return proc
-    ok(f"{label} tunnel started (PID {proc.pid})")
-    return proc
+        warn(f"{label} SSM tunnel exited prematurely{' (retrying with SSL fallback)' if not no_verify else ''}.")
+    return None
 
 
 def open_browser(url):
@@ -513,7 +581,7 @@ def main():
 
     # 9. Check app health
     step(10, f"Checking app health at http://{app_ip}/api/health/ ...")
-    healthy, body = wait_http(f"http://{app_ip}/api/health/", "healthy", timeout=120)
+    healthy, body = wait_http(f"http://{app_ip}/api/health/", "healthy", timeout=30)
     print()
     if healthy:
         ok(f"App health: {GRN}{body}{RST}")
