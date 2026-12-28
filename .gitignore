@@ -16,6 +16,7 @@ myenv/
 
 # Scratch & Debug
 scratch/
+.audit-tmp/
 *.scratch
 *.bak
 
