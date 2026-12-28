@@ -78,8 +78,7 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
 
       - name: Run npm audit
-        run: |
-          npm audit --audit-level=critical
+        run: npm audit
 
   # ----------------------------------------------------------------------------
   # Job 3: Filesystem Vulnerability Scanning (Trivy + SARIF Upload)
